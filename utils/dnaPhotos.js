@@ -2,15 +2,15 @@
  * DNA PHOTOS
  * =============================================================================
  *
- * A Photo Station shot a manager approved is a DNA photo of the item. It is
- * kept in stone_photo_captures (status 'approved', dna_image_url) rather than
- * in the catalog tables, because every Barak sync rebuilds soap_stones and
- * rewrites jewelry_products.all_pictures_link.
+ * A Photo Station shot is a DNA photo of the item. It is kept in
+ * stone_photo_captures (status 'approved', dna_image_url) rather than in the
+ * catalog tables, because every Barak sync rebuilds soap_stones and rewrites
+ * jewelry_products.all_pictures_link.
  *
  * applyDnaPhotos rebuilds the DNA part of the item's gallery after each import
- * and right after an approval: Barak's pictures first, then the DNA photos,
- * newest first. When the item has a Barak photo it stays the main image;
- * when it has none, the latest approved shot is.
+ * and right after a shot is saved or removed: Barak's pictures first, then the
+ * DNA photos in the order they were taken. When the item has a Barak photo it
+ * stays the main image; when it has none, the first shot is.
  *
  * A photo that was also sent to Barak comes back from the feed once Barak's
  * Picture Mapping links it (as <ftp_filename>). From then on the DNA copy is
@@ -32,7 +32,7 @@ async function applyDnaPhotos(pool, itemType, sku = null) {
         SET ${t.gallery} = NULLIF(concat_ws(';', m.base, m.urls), '')
        FROM (
          SELECT x.${t.key} AS item_key, b.base,
-                string_agg(c.dna_image_url, ';' ORDER BY c.reviewed_at DESC NULLS LAST, c.id DESC)
+                  string_agg(c.dna_image_url, ';' ORDER BY c.captured_at, c.id)
                   FILTER (WHERE c.status = 'approved'
                             AND (c.ftp_filename IS NULL
                                  OR strpos(${t.barak}, left(c.ftp_filename, length(c.ftp_filename) - 4)) = 0)) AS urls
