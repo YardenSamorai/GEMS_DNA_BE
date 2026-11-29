@@ -10,7 +10,9 @@
  * applyDnaPhotos rebuilds the DNA part of the item's gallery after each import
  * and right after a shot is saved or removed: Barak's pictures first, then the
  * DNA photos in the order they were taken. When the item has a Barak photo it
- * stays the main image; when it has none, the first shot is.
+ * stays the main image; when it has none, the first shot is. Any URL a shot
+ * ever had in DNA (its earlier versions are kept as clean_url / original_url)
+ * is the station's, never Barak's.
  *
  * A photo that was also sent to Barak comes back from the feed once Barak's
  * Picture Mapping links it (as <ftp_filename>). From then on the DNA copy is
@@ -44,7 +46,8 @@ async function applyDnaPhotos(pool, itemType, sku = null) {
                FROM unnest(string_to_array(COALESCE(x.${t.gallery}, ''), ';')) WITH ORDINALITY AS g(p, n)
               WHERE btrim(p) <> ''
                 AND NOT EXISTS (SELECT 1 FROM stone_photo_captures d
-                                 WHERE d.item_type = $1 AND d.dna_image_url = btrim(p))
+                                 WHERE d.item_type = $1
+                                   AND btrim(p) IN (d.dna_image_url, d.clean_url, d.original_url))
            ) b
           WHERE ($2::text IS NULL OR x.${t.key} = $2)
           GROUP BY x.${t.key}, b.base${t.group}

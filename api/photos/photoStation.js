@@ -2,7 +2,8 @@
 // (phone on a stand over the lit lightbox, the item on its marks) and each
 // shot goes straight into DNA: it is added to the item's gallery (see
 // utils/dnaPhotos.js). Nothing is cleaned or redrawn; the setup makes the
-// photo. The server only turns it upright and keeps the centre square.
+// photo. The server only turns it upright and crops it to the display box (or
+// the centre square when there is no box), keeping the uncropped shot too.
 //
 //   GET  /api/photo-station/status              what is configured
 //   GET  /api/photo-station/queue               stones still needing a photo, most valuable first
@@ -21,6 +22,7 @@
 const multer = require('multer');
 const sharp = require('sharp');
 const { applyDnaPhotos } = require('../../utils/dnaPhotos');
+const { findBox } = require('../../utils/boxCrop');
 
 // The server is a small container. libvips starts a thread per core it can
 // see, which in a container is the host's, and each thread keeps its own
@@ -29,8 +31,7 @@ const { applyDnaPhotos } = require('../../utils/dnaPhotos');
 sharp.concurrency(1);
 sharp.cache(false);
 
-// Saved photos are the centre square of the shot, at most this many pixels a
-// side. The station's stand and the marks on the lightbox put the item there.
+// Saved photos are at most this many pixels on their long side.
 const PHOTO_SIDE = 2400;
 
 const DEFAULT_BRANCH = 'Israel';
@@ -38,18 +39,23 @@ const DEFAULT_CATEGORY = 'emerald';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
-async function squarePhoto(buffer) {
-  const meta = await sharp(buffer, { failOn: 'none' }).metadata();
-  // EXIF orientations 5-8 are quarter turns: the stored width is the height.
-  const turned = (meta.orientation || 1) >= 5;
-  const width = turned ? meta.height : meta.width;
-  const height = turned ? meta.width : meta.height;
-  const side = Math.min(PHOTO_SIDE, width, height);
-  return sharp(buffer, { failOn: 'none' })
-    .rotate()
-    .resize(side, side, { fit: 'cover', position: 'centre' })
-    .jpeg({ quality: 90, mozjpeg: true })
-    .toBuffer();
+// The shot as taken, upright, and the photo DNA shows: the display box alone
+// when there is one (utils/boxCrop.js), else the centre square, where the
+// marks on the lightbox put the item.
+async function shotPhotos(buffer) {
+  const upright = () =>
+    sharp(buffer, { failOn: 'none' }).rotate().resize(PHOTO_SIDE, PHOTO_SIDE, { fit: 'inside', withoutEnlargement: true });
+  const original = await upright().jpeg({ quality: 90, mozjpeg: true }).toBuffer();
+  const meta = await sharp(original).metadata();
+  const side = Math.min(meta.width, meta.height);
+  const area = (await findBox(original)) || {
+    left: Math.floor((meta.width - side) / 2),
+    top: Math.floor((meta.height - side) / 2),
+    width: side,
+    height: side,
+  };
+  const photo = await upright().extract(area).jpeg({ quality: 90, mozjpeg: true }).toBuffer();
+  return { original, photo };
 }
 
 // Same rule as the frontend's usableMediaUrl: the feed sometimes carries a
@@ -402,20 +408,23 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
       const item = await findItem(String(req.body?.sku || '').trim());
       if (!item) return res.status(404).json({ error: 'Item not found' });
 
-      let image;
+      let shot;
       try {
-        image = await squarePhoto(req.file.buffer);
+        shot = await shotPhotos(req.file.buffer);
       } catch (e) {
         return res.status(422).json({ error: 'The file is not a photo that can be read' });
       }
-      const url = await putBlob(item.sku, 'photo', image);
+      const [originalUrl, url] = await Promise.all([
+        putBlob(item.sku, 'original', shot.original),
+        putBlob(item.sku, 'photo', shot.photo),
+      ]);
       const ctx = req.teamCtx;
       const { rows } = await pool.query(
         `INSERT INTO stone_photo_captures
-           (sku, item_type, status, clean_url, dna_image_url, chosen_variant, saved_at, captured_by, captured_by_name)
-         VALUES ($1, $2, 'approved', $3, $3, 'clean', NOW(), $4, $5)
+           (sku, item_type, status, original_url, clean_url, dna_image_url, chosen_variant, saved_at, captured_by, captured_by_name)
+         VALUES ($1, $2, 'approved', $3, $4, $4, 'clean', NOW(), $5, $6)
          RETURNING *`,
-        [item.sku, item.itemType, url, ctx.actorUserId, ctx.memberName || ctx.actorName || null]
+        [item.sku, item.itemType, originalUrl, url, ctx.actorUserId, ctx.memberName || ctx.actorName || null]
       );
       await attachToItem(rows[0]);
       res.json(captureOut(rows[0]));
