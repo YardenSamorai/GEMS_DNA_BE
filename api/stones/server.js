@@ -1316,6 +1316,34 @@ async function listSoapStonesFor(ctx, { assignedTo } = {}) {
       /* jewelry_products may not exist yet — leave the set empty. */
     }
 
+    // Stones out on a memo issued in the app (separate from Barak's location,
+    // which is what `onMemo` reads). Same tiers: the memo itself is status,
+    // the client it went to is the exact place.
+    const appMemoBySku = new Map();
+    if (showStatus && ownerId) {
+      try {
+        const am = await pool.query(
+          `SELECT DISTINCT ON (mi.item_sku) mi.item_sku, m.id, m.memo_number, c.name AS company
+             FROM memo_items mi
+             JOIN memos m ON m.id = mi.memo_id
+             LEFT JOIN crm_companies c ON c.id = m.company_id
+            WHERE mi.item_type = 'stone' AND mi.status = 'out'
+              AND m.status IN ('out', 'partially_returned') AND m.user_id = $1
+            ORDER BY mi.item_sku, m.issued_at DESC NULLS LAST, m.id DESC`,
+          [ownerId]
+        );
+        for (const r of am.rows) {
+          appMemoBySku.set(r.item_sku, {
+            id: r.id,
+            number: r.memo_number || null,
+            company: showExact ? r.company || null : null,
+          });
+        }
+      } catch {
+        /* memo tables may not exist yet — no app memos. */
+      }
+    }
+
     const stones = result.rows.map((row) => {
       // בחירת תמונה ראשית.
       // Many rows carry a folder-only URL (".../StoneImages/") with no
@@ -1410,6 +1438,7 @@ async function listSoapStonesFor(ctx, { assignedTo } = {}) {
         // every tier except `hidden`, which conceals location entirely.
         onMemo: showStatus ? computeOnMemo(row.location) : false,
         onHold: showStatus ? !!(row.holder && String(row.holder).trim()) : false,
+        appMemo: appMemoBySku.get(row.sku) || null,
 
         // Internal cost basis per carat — owner/manager only. Nulled for every
         // other viewer so the figure never leaves the API.
@@ -1438,7 +1467,9 @@ async function listSoapStonesFor(ctx, { assignedTo } = {}) {
         
         // Grouping & inventory layout
         groupingType: row.grouping_type || "",
-        box: row.box || "",
+        // The box says exactly where the stone sits in the safe, so it is
+        // exact location detail.
+        box: showExact ? row.box || "" : "",
         stones: row.stones != null ? Number(row.stones) : null,
 
         // Linked jewelry model (from the CSV "Jewelry Model" column). Only kept
@@ -8335,6 +8366,11 @@ app.get("/api/memos/active-skus", async (req, res) => {
   try {
     const ctx = await resolveTeamContext(req);
     if (!ctx.actorUserId) return res.status(400).json({ error: "userId is required" });
+    // Same tiers as the stone list: no status for `hidden`, and the client a
+    // memo went to only for full location access.
+    const locView = locationViewFor(ctx);
+    if (locView === 'hidden') return res.json({ byStoneSku: {}, byJewelrySku: {} });
+    const showClient = locView === 'full';
     const tenantUserId = ctx.tenantUserId;
     const r = await pool.query(`
       SELECT mi.item_type, mi.item_sku, mi.memo_id, m.memo_number, m.company_id, c.name AS company_name
@@ -8352,8 +8388,8 @@ app.get("/api/memos/active-skus", async (req, res) => {
       target[row.item_sku] = {
         memoId: row.memo_id,
         memoNumber: row.memo_number,
-        companyId: row.company_id,
-        companyName: row.company_name,
+        companyId: showClient ? row.company_id : null,
+        companyName: showClient ? row.company_name : null,
       };
     }
     res.json({ byStoneSku, byJewelrySku });
