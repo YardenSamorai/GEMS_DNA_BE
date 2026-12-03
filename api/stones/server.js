@@ -859,7 +859,7 @@ app.use(async (req, res, next) => {
     if (ctx?.role !== 'store_user') return next();
 
     const allowed = STORE_USER_ALLOWED_PREFIXES.some((p) =>
-      req.path === p || req.path.startsWith(p)
+      p.endsWith('/') ? req.path.startsWith(p) : req.path === p
     );
     if (allowed) return next();
 
@@ -2006,7 +2006,8 @@ async function listJewelryFor(ctx) {
         metal_type: row.metal_type,
         currency: row.currency,
         availability: row.availability,
-        shipping_from: row.shipping_from,
+        // The branch is derived from it, so it is a location in its own right.
+        shipping_from: showBranch ? row.shipping_from : null,
         category: row.category,
         full_description: row.full_description,
         jewelry_size: row.jewelry_size,
@@ -10401,6 +10402,18 @@ app.get("/api/portal/memos", async (req, res) => {
   }
 });
 
+// A stored item snapshot is whatever the main app captured, list price and
+// branch included. A store gets the descriptive fields only.
+const PORTAL_SNAPSHOT_FIELDS = [
+  'title', 'name', 'shape', 'category', 'weight', 'weightCt', 'color', 'clarity', 'lab', 'origin',
+  'certificate', 'certificateNumber', 'certificateUrl', 'imageUrl', 'measurements', 'treatment',
+  'jewelryType', 'metalType', 'collection', 'style', 'stoneType',
+];
+const portalSnapshot = (snap) =>
+  snap && typeof snap === 'object'
+    ? Object.fromEntries(PORTAL_SNAPSHOT_FIELDS.filter((k) => snap[k] != null && snap[k] !== '').map((k) => [k, snap[k]]))
+    : {};
+
 // GET /api/portal/memos/:id — single memo + items, scoped to the store.
 app.get("/api/portal/memos/:id", async (req, res) => {
   try {
@@ -10410,7 +10423,7 @@ app.get("/api/portal/memos/:id", async (req, res) => {
     const memoRes = await pool.query(`
       SELECT m.id, m.memo_number, m.status, m.issued_at, m.due_at,
              m.total_value, m.currency, m.notes,
-             m.user_id, m.company_id,
+             m.company_id,
              c.name AS company_name, c.email AS company_email, c.phone AS company_phone,
              c.address AS company_address, c.city AS company_city, c.country AS company_country,
              c.logo_url AS company_logo,
@@ -10433,25 +10446,26 @@ app.get("/api/portal/memos/:id", async (req, res) => {
       SELECT id, memo_id, item_type, item_sku, item_id,
              snapshot, memo_price, quantity, status,
              pending_status, pending_at, pending_note,
-             returned_at, sold_at, notes,
+             returned_at, sold_at,
              created_at, updated_at
         FROM memo_items
        WHERE memo_id = $1
     ORDER BY created_at ASC
     `, [id]);
 
-    // Signatures — same shape the supplier sees so both parties can
-    // verify each other's signature blocks.
+    // Signatures — the signed blocks both parties verify, without the
+    // supplier's account id, IP address or browser.
     const sigsRes = await pool.query(`
-      SELECT id, event, signer_role, signer_clerk_id, signer_name, signer_email,
-             signature_url, consent_text, integrity_hash, ip_address, user_agent,
+      SELECT id, event, signer_role, signer_name, signer_email,
+             signature_url, consent_text, integrity_hash,
              pdf_url, token_id, signed_at
         FROM memo_signatures
        WHERE memo_id = $1
     ORDER BY signed_at ASC, id ASC
     `, [id]);
 
-    res.json({ ...memo, items: itemsRes.rows, signatures: sigsRes.rows });
+    const items = itemsRes.rows.map((it) => ({ ...it, snapshot: portalSnapshot(it.snapshot) }));
+    res.json({ ...memo, items, signatures: sigsRes.rows });
   } catch (e) {
     res.status(e.status || 500).json({ error: e.message });
   }
@@ -11057,8 +11071,7 @@ app.get("/api/portal/items/jewelry/:idOrSku", async (req, res) => {
         role: s.role || '',
         quantity: s.quantity || 1,
         sku: s.stone_sku,
-        snapshot: s.snapshot || {},
-        notes: s.notes || '',
+        snapshot: portalSnapshot(s.snapshot),
       })),
       metals: metals.rows.map((m) => ({
         id: m.id,

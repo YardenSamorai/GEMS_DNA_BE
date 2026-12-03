@@ -73,6 +73,23 @@ const canShoot = (ctx) =>
     (ctx.permissions?.sections || []).includes('photos'));
 const canReview = (ctx) => !!ctx && !ctx.isStoreUser && (ctx.isOwner || ctx.role === 'manager');
 
+// The inventory's location tiers (locationViewFor in server.js): the station
+// must not show a shooter more of where a stone is than the inventory would.
+const locationAccess = (ctx) => {
+  const view = ctx?.isAuthenticated ? ctx.permissions?.locationView || 'hidden' : 'hidden';
+  const exact = view === 'full';
+  const holder = exact || view === 'memo_branch';
+  return { exact, holder, branch: holder || view === 'branch_only', status: view !== 'hidden' };
+};
+const withAccess = (summary, access) => ({
+  ...summary,
+  branch: access.branch ? summary.branch ?? null : null,
+  location: access.exact ? summary.location ?? null : null,
+  box: access.exact ? summary.box ?? null : null,
+  holder: access.holder ? summary.holder ?? null : null,
+  onMemo: access.status ? summary.onMemo : false,
+});
+
 const stoneSummary = (row, onMemo) => ({
   sku: row.sku,
   itemType: 'stone',
@@ -266,7 +283,8 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
       const category = String(req.query.category || DEFAULT_CATEGORY).trim().toLowerCase();
       const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 30));
       const kind = String(req.query.kind || 'all').toLowerCase();
-      const location = String(req.query.location || 'all').trim();
+      const access = locationAccess(req.teamCtx);
+      const location = access.exact ? String(req.query.location || 'all').trim() : 'all';
       const { rows } = await pool.query(
         `SELECT s.sku, s.shape, s.weight, s.category, s.color, s.grouping_type, s.stones,
                 s.branch, s.location, s.box, s.holder, s.total_price, s.image, s.additional_pictures,
@@ -322,11 +340,13 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
         mineToday: mine.rows[0]?.today || 0,
         mineWeek: mine.rows[0]?.week || 0,
         kinds: { all: atLocation.length, ...countBy(atLocation, kindOf) },
-        locations: Object.entries(countBy(ofKind, (r) => r.location || ''))
-          .filter(([name]) => name)
-          .sort((a, b) => b[1] - a[1])
-          .map(([name, n]) => ({ name, n })),
-        items: shown.slice(0, limit).map((r, i) => ({ rank: i + 1, ...stoneSummary(r, false) })),
+        locations: access.exact
+          ? Object.entries(countBy(ofKind, (r) => r.location || ''))
+            .filter(([name]) => name)
+            .sort((a, b) => b[1] - a[1])
+            .map(([name, n]) => ({ name, n }))
+          : [],
+        items: shown.slice(0, limit).map((r, i) => ({ rank: i + 1, ...withAccess(stoneSummary(r, false), access) })),
       });
     } catch (e) {
       console.error('photo-station queue error:', e);
@@ -355,10 +375,11 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
         ),
       ]);
       const exact = (s) => s.sku.toUpperCase() === q.toUpperCase() || (s.stockNumber || '').toUpperCase() === q.toUpperCase();
+      const access = locationAccess(req.teamCtx);
       const items = [
         ...stones.rows.map((r) => stoneSummary(r, computeOnMemo(r.location))),
         ...jewelry.rows.map((r) => jewelrySummary(r, computeOnMemo(r.location))),
-      ];
+      ].map((s) => withAccess(s, access));
       res.json({ items: [...items.filter(exact), ...items.filter((s) => !exact(s))].slice(0, 8) });
     } catch (e) {
       console.error('photo-station search error:', e);
@@ -392,7 +413,7 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
           ORDER BY captured_at, id`,
         [item.sku, item.itemType]
       );
-      res.json({ ...summaryOf(item), shots: shots.rows.map(captureOut) });
+      res.json({ ...withAccess(summaryOf(item), locationAccess(req.teamCtx)), shots: shots.rows.map(captureOut) });
     } catch (e) {
       console.error('photo-station stone error:', e);
       res.status(500).json({ error: e.message });
@@ -482,6 +503,7 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
           LIMIT $2`,
         [statuses, limit]
       );
+      const { exact } = locationAccess(req.teamCtx);
       res.json({
         items: rows.map((r) => ({
           ...captureOut(r),
@@ -491,7 +513,7 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
               category: r.j_type || r.j_category || null,
               metal: r.j_metal || null,
               weightCt: r.j_carat != null ? Number(r.j_carat) : null,
-              location: r.j_location || null,
+              location: exact ? r.j_location || null : null,
             }
             : {
               shape: r.shape || null,
@@ -500,7 +522,7 @@ module.exports = function registerPhotoStation(app, { pool, requireAuth, resolve
               color: r.color || null,
               groupingType: r.grouping_type || null,
               stones: r.stones != null ? Number(r.stones) : null,
-              location: r.location || null,
+              location: exact ? r.location || null : null,
             },
         })),
       });
