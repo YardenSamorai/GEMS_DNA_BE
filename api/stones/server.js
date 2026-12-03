@@ -1722,8 +1722,23 @@ const resolvePairPartner = async (stone) => {
   return mapPublicStoneRow(rows[0]);
 };
 
+// The public DNA pages show specs to anyone but prices only to signed-in staff.
+// The price "encryption" key ships in the frontend bundle, so it hides
+// nothing: a price may only be sent to a caller allowed to read it.
+const isStaffViewer = async (req) => {
+  if (!req.auth?.userId) return false;
+  try {
+    const ctx = await resolveTeamContext(req);
+    return Boolean(ctx.memberId) && !ctx.isStoreUser;
+  } catch (_) {
+    return false;
+  }
+};
+
+const withoutPrices = (stone) =>
+  stone && { ...stone, price_per_carat: null, total_price: null };
+
 app.get("/api/stones/:stone_id", async (req, res) => {
-  console.log("🚨 /api/stones/:stone_id CALLED");
   try {
     const { stone_id } = req.params;
     const result = await pool.query(
@@ -1745,7 +1760,8 @@ app.get("/api/stones/:stone_id", async (req, res) => {
     // pair_stone stays as it was for older clients that only render a link.
     stone.pair = stone.set ? null : await resolvePairPartner(result.rows[0]);
 
-    res.json(stone);
+    if (await isStaffViewer(req)) return res.json(stone);
+    res.json({ ...withoutPrices(stone), pair: withoutPrices(stone.pair) });
   } catch (error) {
     console.error("❌ Error fetching stone:", error);
     res.status(500).json({ error: "Internal server error" });
@@ -2267,8 +2283,10 @@ app.get("/api/jewelry/:modelNumber", async (req, res) => {
     const item = result.rows[0];
 
     // This is the public DNA endpoint — anyone with the model number can call
-    // it, so what we paid for the piece must not ride along in the SELECT *.
+    // it, so what we paid for the piece, and which client holds it on memo
+    // (Barak's location), must not ride along in the SELECT *.
     delete item.real_unit_cost;
+    delete item.location;
 
     const numericFields = [
       "jewelry_weight",
@@ -2281,7 +2299,9 @@ app.get("/api/jewelry/:modelNumber", async (req, res) => {
       }
     });
 
-    if (item.price !== null && item.price !== undefined) {
+    if (!(await isStaffViewer(req))) {
+      item.price = null;
+    } else if (item.price !== null && item.price !== undefined) {
       item.price = encrypt(item.price.toString());
     }
 
