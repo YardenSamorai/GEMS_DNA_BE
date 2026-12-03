@@ -25,10 +25,17 @@ const EXPORT_MAX_ROWS = 20000;
 const LINK_TTL_MS = 60 * 60 * 1000;
 const CACHE_TTL_MS = 2 * 60 * 1000;
 
-const LINK_SECRET =
-  process.env.API_LINK_SECRET ||
-  process.env.ENCRYPT_SECRET ||
-  crypto.randomBytes(32).toString('hex');
+// Never ENCRYPT_SECRET: the frontend bundle carries it, so anyone could sign a
+// download link with it. Read lazily, since this module loads before dotenv.
+let fallbackLinkSecret;
+const linkSecret = () => {
+  if (process.env.API_LINK_SECRET) return process.env.API_LINK_SECRET;
+  if (process.env.CLERK_SECRET_KEY) {
+    return crypto.createHmac('sha256', process.env.CLERK_SECRET_KEY).update('gems-dna:download-links').digest('hex');
+  }
+  if (!fallbackLinkSecret) fallbackLinkSecret = crypto.randomBytes(32).toString('hex');
+  return fallbackLinkSecret;
+};
 
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest('hex');
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
@@ -266,14 +273,14 @@ module.exports = function registerPublicApi(app, deps) {
 
   function signLink(keyId, dataset, params) {
     const payload = b64url(JSON.stringify({ k: keyId, d: dataset, p: params, e: Date.now() + LINK_TTL_MS }));
-    const sig = b64url(crypto.createHmac('sha256', LINK_SECRET).update(payload).digest());
+    const sig = b64url(crypto.createHmac('sha256', linkSecret()).update(payload).digest());
     return `${payload}.${sig}`;
   }
 
   function readLink(token) {
     const [payload, sig] = String(token || '').split('.');
     if (!payload || !sig) throw new ApiError(400, 'Malformed link.');
-    const want = b64url(crypto.createHmac('sha256', LINK_SECRET).update(payload).digest());
+    const want = b64url(crypto.createHmac('sha256', linkSecret()).update(payload).digest());
     const a = Buffer.from(sig);
     const b = Buffer.from(want);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) throw new ApiError(403, 'Invalid link.');

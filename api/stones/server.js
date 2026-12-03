@@ -12048,6 +12048,30 @@ const getValidOutlookToken = async (userId) => {
   return td.access_token;
 };
 
+// The state names whose mailbox this becomes, so it is signed with a key only
+// the server holds (ENCRYPT_SECRET ships in the frontend bundle).
+const outlookStateSig = (payload) =>
+  crypto
+    .createHmac("sha256", crypto.createHmac("sha256", CLERK_SECRET_KEY || "").update("gems-dna:outlook-state").digest())
+    .update(payload)
+    .digest("base64url");
+const signOutlookState = (data) => {
+  const payload = Buffer.from(JSON.stringify(data)).toString("base64url");
+  return `${payload}.${outlookStateSig(payload)}`;
+};
+const readOutlookState = (state) => {
+  const [payload, sig] = String(state || "").split(".");
+  if (!payload || !sig || !CLERK_SECRET_KEY) return null;
+  const a = Buffer.from(sig);
+  const b = Buffer.from(outlookStateSig(payload));
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    return JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch (_) {
+    return null;
+  }
+};
+
 // 1. Auth URL
 app.get("/api/crm/outlook/auth-url", (req, res) => {
   if (!outlookConfigured()) {
@@ -12058,7 +12082,7 @@ app.get("/api/crm/outlook/auth-url", (req, res) => {
   const { userId } = req.query;
   if (!userId) return res.status(400).json({ error: "userId is required" });
 
-  const state = encrypt(JSON.stringify({ userId, ts: Date.now() }));
+  const state = signOutlookState({ userId, ts: Date.now() });
   const params = new URLSearchParams({
     client_id: OUTLOOK_CLIENT_ID,
     response_type: "code",
@@ -12086,8 +12110,8 @@ app.get("/api/crm/outlook/callback", async (req, res) => {
   if (!code || !state) return redirectBack("error", "Missing code or state");
 
   try {
-    const decoded = JSON.parse(decrypt(state));
-    const userId = decoded.userId;
+    const decoded = readOutlookState(state);
+    const userId = decoded?.userId;
     if (!userId) return redirectBack("error", "Invalid state");
     if (Date.now() - decoded.ts > 10 * 60 * 1000) return redirectBack("error", "Auth link expired");
 
