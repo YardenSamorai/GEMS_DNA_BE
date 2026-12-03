@@ -27,6 +27,10 @@ const clerkClient = CLERK_SECRET_KEY
   ? createClerkClient({ secretKey: CLERK_SECRET_KEY })
   : null;
 const app = express();
+// Must be set before the first app.use creates the router. The auth gates
+// below read req.path, so a route that also answered /API/... or /Api/...
+// would be reached with every gate skipped.
+app.set('case sensitive routing', true);
 // Render/Vercel terminate TLS at a proxy; trust the first hop so req.ip
 // reflects the real client (correct per-client rate limiting) instead of the
 // shared proxy address.
@@ -207,9 +211,12 @@ const PUBLIC_API_ROUTES = [
 ];
 const isPublicApiRoute = (method, path) =>
   PUBLIC_API_ROUTES.some(([m, re]) => (m === '*' || m === method) && re.test(path));
+// Case-insensitive on purpose: a gate that misses /API/... must never be what
+// stands between a stranger and a handler.
+const isApiPath = (req) => /^\/api\//i.test(req.path);
 
 app.use((req, res, next) => {
-  if (req.method === 'OPTIONS' || !req.path.startsWith('/api/')) return next();
+  if (req.method === 'OPTIONS' || !isApiPath(req)) return next();
   if (req.auth?.userId) return next();
   const method = req.method === 'HEAD' ? 'GET' : req.method;
   if (isPublicApiRoute(method, req.path)) return next();
@@ -221,7 +228,7 @@ app.use((req, res, next) => {
 // the frontend only ever sends its own id, so legitimate calls are unchanged.
 app.use((req, res, next) => {
   const uid = req.auth?.userId;
-  if (uid && req.path.startsWith('/api/')) {
+  if (uid && isApiPath(req)) {
     if (req.query && 'userId' in req.query) req.query.userId = uid;
     if (req.body && typeof req.body === 'object' && 'userId' in req.body) req.body.userId = uid;
   }
@@ -237,7 +244,7 @@ const MEMBER_CACHE_MS = 60 * 1000;
 const memberCache = new Map();
 app.use(async (req, res, next) => {
   const uid = req.auth?.userId;
-  if (req.method === 'OPTIONS' || !uid || !req.path.startsWith('/api/')) return next();
+  if (req.method === 'OPTIONS' || !uid || !isApiPath(req)) return next();
   const method = req.method === 'HEAD' ? 'GET' : req.method;
   if (isPublicApiRoute(method, req.path)) return next();
   const hit = memberCache.get(uid);
@@ -845,7 +852,7 @@ const STORE_USER_ALLOWED_PREFIXES = [
 app.use(async (req, res, next) => {
   try {
     // Cheap pre-check: only API requests from a verified user.
-    if (!req.path.startsWith('/api/')) return next();
+    if (!isApiPath(req)) return next();
     if (!req.auth?.userId) return next();
 
     const ctx = await resolveTeamContext(req);
